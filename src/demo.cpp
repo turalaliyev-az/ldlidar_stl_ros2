@@ -20,6 +20,8 @@
  */
 
 #include <chrono>
+#include <thread>
+#include <unistd.h>
 #include "ros2_api.h"
 #include "ldlidar_driver.h"
 
@@ -27,6 +29,19 @@ void  ToLaserscanMessagePublish(ldlidar::Points2D& src, double lidar_spin_freq, 
   rclcpp::Node::SharedPtr& node, rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr& lidarpub);
 
 uint64_t GetSystemTimeStamp(void);
+
+// Leave main() after rclcpp::init the orderly way. exit() here ran static
+// destructors while rclcpp's signal-handling thread was still up, and about
+// once in 30,000 restarts the process died of heap corruption on the way out
+// (SIGABRT "malloc_consolidate(): unaligned fastbin chunk", or SIGSEGV).
+static int Shutdown(ldlidar::LDLidarDriver* driver, int code) {
+  if (driver != nullptr) {
+    driver->Stop();
+    delete driver;
+  }
+  rclcpp::shutdown();
+  return code;
+}
 
 int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
@@ -72,6 +87,23 @@ int main(int argc, char **argv) {
   node->get_parameter("angle_crop_max", setting.angle_crop_max);
   node->get_parameter("no_data_exit_s", no_data_exit_s);
 
+  // An unplugged lidar: wait here for its port instead of exiting to be
+  // respawned every few seconds (that wrote a log file and ~15 log lines per
+  // attempt, ~29,000 files a day). Ctrl+C / the service stopping still works.
+  if (access(port_name.c_str(), F_OK) != 0) {
+    RCLCPP_WARN(node->get_logger(), "lidar port %s not there; waiting for it to appear",
+                port_name.c_str());
+    while (rclcpp::ok() && access(port_name.c_str(), F_OK) != 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    if (!rclcpp::ok()) {
+      return Shutdown(nullptr, EXIT_SUCCESS);
+    }
+    // Give udev a moment to set the port's permissions after it appears.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    RCLCPP_INFO(node->get_logger(), "lidar port %s appeared", port_name.c_str());
+  }
+
   ldlidar::LDLidarDriver* ldlidarnode = new ldlidar::LDLidarDriver();
 
   RCLCPP_INFO(node->get_logger(), "LDLiDAR SDK Pack Version is: %s", ldlidarnode->GetLidarSdkVersionNumber().c_str());
@@ -93,7 +125,7 @@ int main(int argc, char **argv) {
     type_name = ldlidar::LDType::STL_27L;
   } else {
     RCLCPP_ERROR(node->get_logger(), "Error, input <product_name> is illegal.");
-    exit(EXIT_FAILURE);
+    return Shutdown(ldlidarnode, EXIT_FAILURE);
   }
 
   ldlidarnode->RegisterGetTimestampFunctional(std::bind(&GetSystemTimeStamp)); 
@@ -104,14 +136,14 @@ int main(int argc, char **argv) {
     RCLCPP_INFO(node->get_logger(), "ldlidar node start is success");
   } else {
     RCLCPP_ERROR(node->get_logger(), "ldlidar node start is fail");
-    exit(EXIT_FAILURE);
+    return Shutdown(ldlidarnode, EXIT_FAILURE);
   }
 
   if (ldlidarnode->WaitLidarCommConnect(3000)) {
     RCLCPP_INFO(node->get_logger(), "ldlidar communication is normal.");
   } else {
     RCLCPP_ERROR(node->get_logger(), "ldlidar communication is abnormal.");
-    exit(EXIT_FAILURE);
+    return Shutdown(ldlidarnode, EXIT_FAILURE);
   }
 
   // create ldlidar data topic and publisher
@@ -153,15 +185,8 @@ int main(int argc, char **argv) {
     r.sleep();
   }
 
-  ldlidarnode->Stop();
-
-  delete ldlidarnode;
-  ldlidarnode = nullptr;
-
   RCLCPP_INFO(node->get_logger(), "ldlidar_published is end");
-  rclcpp::shutdown();
-
-  return exit_code;
+  return Shutdown(ldlidarnode, exit_code);
 }
 
 void  ToLaserscanMessagePublish(ldlidar::Points2D& src,  double lidar_spin_freq, LaserScanSetting& setting,

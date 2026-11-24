@@ -26,7 +26,8 @@
 namespace ldlidar {
 
 SerialInterfaceLinux::SerialInterfaceLinux()
-    : rx_thread_(nullptr), rx_count_(0), read_callback_(nullptr) {
+    : rx_thread_(nullptr), rx_count_(0), is_cmd_opened_(false),
+      rx_thread_exit_flag_(true), read_callback_(nullptr) {
   com_handle_ = -1;
   com_baudrate_ = 0;
 }
